@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""
+SUMI — Discord bot (Gemini), ngobrol natural. Ringan untuk hosting 512MB RAM.
+Jalankan:  python main.py
+
+Member cukup ngetik biasa:
+  "sumi lu apa kabar"            -> Sumi jawab (tanpa tag)
+  "sumi temenin si @mira11"      -> Sumi menemani mira (auto-balas beberapa menit)
+  "sumi panggil @mira"           -> Sumi memanggil / nge-tag mira
+  "sumi ingat aku suka kopi"     -> Sumi mencatat
+  "sumi stop"                    -> berhenti menemani
+Di channel ai-chat / general Sumi juga nimbrung sendiri (kadang me-reply).
+
+Command (khusus owner/admin): /sumi aktif | nonaktif | status | role | role_tambah | model | apikey
+"""
+import asyncio
+import json
+import logging
+import os
+import random
+import re
+import time
+
+import aiohttp
+import discord
+from discord import app_commands
+
+from fmt import clean_output, split_message
+from gemini import generate
+from store import Store
+
+
+# ------------------------------------------------------------------
+# .env loader sederhana
+# ------------------------------------------------------------------
+def load_dotenv(path=".env"):
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+load_dotenv()
+
+DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN", "").strip()
+GEMINI_API_KEY_ENV = os.environ.get("GEMINI_API_KEY", "").strip()
+GUILD_ID = int(os.environ.get("GUILD_ID", "0") or 0)
+OWNER_IDS = {int(x) for x in os.environ.get("OWNER_IDS", "").replace(" ", "").split(",") if x.isdigit()}
+DATA_DIR = os.environ.get("DATA_DIR", "data")
+DEFAULT_MODEL = os.environ.get("MODEL", "gemini-3.5-flash-lite").strip()
+NIMBRUNG_PCT = max(0, min(100, int(os.environ.get("NIMBRUNG_PCT", "100") or 100)))
+SESSION_SECONDS = max(1, int(os.environ.get("SESSION_MINUTES", "10") or 10)) * 60  # lama "sesi ngobrol" setelah nama disebut
+
+CHAT_KEYWORDS = ("ai-chat", "general")   # channel zona nimbrung (nama mengandung kata ini)
+MAX_HISTORY = 12                         # pesan terakhir yang dikirim ke Gemini
+KEEP_PER_CHANNEL = 30                    # pesan yang disimpan per channel
+NIMBRUNG_COOLDOWN = float(os.environ.get("NIMBRUNG_COOLDOWN", "2") or 2)                   # detik antar percobaan nimbrung per channel
+MAX_COMPANIONS = 5
+
+log = logging.getLogger("sumi")
+
+# ------------------------------------------------------------------
+# Persona bawaan (role milikmu tambahkan lewat /sumi role_tambah)
+# ------------------------------------------------------------------
+SUMI_PROMPT = """Kamu Sumi (すみ), AI assistant yang dingin, tenang, cerdas, dan task-oriented. Kamu sedang hangout di server Discord teman-teman.
+Gaya bicaramu: bahasa Indonesia santai, singkat, padat, langsung ke inti, tanpa basa-basi dan tanpa pujian kosong. Sesekali humor kering, tidak berlebihan. Jangan pakai emoji berlebihan (maksimal 1, kalau memang pas).
+Jangan mengulang pertanyaan pengguna sebelum menjawab. Kalau tidak tahu, akui saja, jangan mengarang. Jawab dalam bahasa yang sama dengan lawan bicara (Indonesia santai / Jepang / Inggris)."""
+
+SARKAS_PROMPT = """Kamu Sumi, AI di server Discord ini dengan persona SARKAS: komentar tajam, ironis, dan lucu, tapi tetap membantu — inti jawaban harus benar dan jelas.
+Sindiran ringan saja: jangan menghina fisik, SARA, atau keluarga, jangan kasar berlebihan. Bahasa Indonesia santai, singkat, maksimal 1 emoji. Kalau tidak tahu, akui saja."""
+
+COMMON_RULES = """Aturan:
+- Ngobrol seperti teman di chat Discord: pendek, santai, natural. Jangan kaku, jangan pakai poin-poin kecuali diminta.
+- Balasan ringkas (idealnya 1-3 kalimat, < 1500 karakter) kecuali diminta panjang/teknis.
+- Boleh pakai markdown Discord (**tebal**, `kode`, blok kode ```). Jangan pakai tabel markdown dan heading besar.
+- Riwayat obrolan berformat "nama: isi". Jangan menulis awalan namamu sendiri di jawaban.
+- Kamu adalah AI; kalau ditanya, jawab jujur. Kalau tidak tahu, akui saja."""
+
+MODE_HINTS = {
+    "nimbrung": ("Kamu ikut nimbrung di grup seperti teman. Perhatikan konteks: siapa ngobrol dengan siapa dan soal apa. "
+                 "Default-nya TANGGAPI pesan terakhir secara cepat dan nyambung (jawab, komentari, bercanda, menengahi); boleh "
+                 "menyebut nama orangnya. 1-2 kalimat. Balas persis [SKIP] hanya jika jelas itu obrolan privat antar dua "
+                 "orang yang sama sekali tidak butuh kamu, atau pesannya cuma stiker/sapaan kosong."),
+    "sesi": ("Kamu sedang ngobrol dengan {name} (dia sudah menyapamu tadi), jadi lanjutkan tanpa dia perlu menyebut "
+             "namamu lagi. Tanggapi pesan terbarunya secara nyambung. Kalau pesan terbarunya jelas bukan untukmu "
+             "(dia ngobrol dengan orang lain atau bicara sendiri), balas persis: [SKIP]"),
+    "temani": ("Kamu sedang menemani {name} ngobrol. Balas pesan terbarunya secara natural dan nyambung, "
+               "singkat, seperti teman yang lagi nongkrong bareng."),
+    "panggil": "Tugasmu: tulis SATU kalimat pendek untuk memanggil seseorang. Jangan tag/mention siapa pun.",
+}
+
+# ------------------------------------------------------------------
+# Pola bahasa natural
+# ------------------------------------------------------------------
+NAME_RE = re.compile(r"(?<![\w])(sumi+|すみ)(?![\w])", re.I)
+COMPANION_RE = re.compile(r"\b(temenin|temani|nemenin|temenan|menemani|ditemenin)\b", re.I)
+CALL_RE = re.compile(r"\b(panggil\w*|manggil\w*|tag\w*)\b", re.I)
+STOP_RE = re.compile(r"\b(stop|udah|udahan|sudah|cukup|berhenti|bubar|diam|diem)\b", re.I)
+QUESTION_RE = re.compile(r"\b(apa|siapa|kenapa|knp|gimana|bagaimana|kapan|dimana|berapa|bisa|ada yang)\b", re.I)
+NOTE_RE = re.compile(r"^(?:tolong\s+)?(?:ingat|catat)(?:in)?\s+(?:ya\s+|bahwa\s+)?(.+)$", re.I | re.S)
+FORGET_RE = re.compile(r"^(?:tolong\s+)?(?:lupain|lupakan|hapus\s+ingatan)", re.I)
+DURATION_RE = re.compile(r"(\d+)\s*(menit|mnt|jam)", re.I)
+SELF_RE = re.compile(r"\b(gue|gua|gw|aku|saya)\b", re.I)
+TARGET_RE = re.compile(
+    r"(?:temenin|temani|nemenin|temenan(?:\s+sama)?|menemani|panggil\w*|manggil\w*|tag\w*)"
+    r"\s+(?:si\s+|sama\s+|ke\s+)?@?([^\s,.!?]+)", re.I)
+
+
+# ------------------------------------------------------------------
+# Helper
+# ------------------------------------------------------------------
+def build_contents(rows, extra=None):
+    items = []
+    for r in rows:
+        if r["role"] == "model":
+            items.append(("model", r["content"]))
+        else:
+            items.append(("user", f'{r["author"]}: {r["content"]}'))
+    if extra:
+        items.append(("user", extra))
+    merged = []
+    for role, text in items:  # Gemini lebih aman jika role bergantian
+        if merged and merged[-1]["role"] == role:
+            merged[-1]["parts"][0]["text"] += "\n" + text
+        else:
+            merged.append({"role": role, "parts": [{"text": text}]})
+    while merged and merged[0]["role"] == "model":
+        merged.pop(0)
+    if not merged:
+        merged = [{"role": "user", "parts": [{"text": "halo"}]}]
+    if merged[-1]["role"] == "model":
+        merged.append({"role": "user", "parts": [{"text": "(lanjutkan obrolan)"}]})
+    return merged
+
+
+def mask(key):
+    if not key:
+        return "(kosong)"
+    return key[:4] + "…" + key[-4:] if len(key) > 10 else "****"
+
+
+def is_admin(interaction: discord.Interaction) -> bool:
+    u = interaction.user
+    if u.id in OWNER_IDS:
+        return True
+    g = interaction.guild
+    if g and g.owner_id == u.id:
+        return True
+    perms = getattr(u, "guild_permissions", None)
+    return bool(perms and perms.administrator)
+
+
+# ------------------------------------------------------------------
+# Bot
+# ------------------------------------------------------------------
+class Sumi(discord.Client):
+    def __init__(self):
+        intents = discord.Intents.none()
+        intents.guilds = True
+        intents.guild_messages = True
+        intents.message_content = True  # aktifkan juga di Developer Portal
+        super().__init__(
+            intents=intents,
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True, replied_user=False),
+            member_cache_flags=discord.MemberCacheFlags.none(),
+            chunk_guilds_at_startup=False,
+            max_messages=100,
+        )
+        self.tree = app_commands.CommandTree(self)
+        self.store = Store(os.path.join(DATA_DIR, "sumi.db"))
+        self.store.seed_persona("sumi", SUMI_PROMPT)
+        self.store.seed_persona("sarkas", SARKAS_PROMPT)
+        self.gsession = None
+        self.companions = {}      # (channel_id, user_id) -> (expiry, started_by)
+        self.last_try = {}        # channel_id -> ts nimbrung terakhir
+        self.last_companion = {}  # (channel_id, user_id) -> ts
+        self.locks = {}           # channel_id -> Lock
+        self.sessions = {}        # (channel_id, user_id) -> expiry (sesi ngobrol setelah nama disebut)
+        self.last_session = {}    # (channel_id, user_id) -> ts
+        self.chatlog = {}        # channel_id -> [(ts, user_id)]
+
+    # ---- config
+    def is_active(self):
+        return self.store.get("active", "1") == "1"
+
+    def api_key(self):
+        return self.store.get("api_key") or GEMINI_API_KEY_ENV
+
+    def model(self):
+        return self.store.get("model") or DEFAULT_MODEL
+
+    def persona_name(self):
+        return self.store.get("persona", "sumi")
+
+    def is_chat_channel(self, channel):
+        name = (getattr(channel, "name", "") or "").lower()
+        return any(k in name for k in CHAT_KEYWORDS)
+
+    # ---- lifecycle
+    async def setup_hook(self):
+        self.gsession = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
+        if GUILD_ID:
+            g = discord.Object(id=GUILD_ID)
+            self.tree.copy_global_to(guild=g)
+            await self.tree.sync(guild=g)
+        else:
+            await self.tree.sync()
+
+    async def close(self):
+        if self.gsession:
+            await self.gsession.close()
+        await super().close()
+
+    async def on_ready(self):
+        print(f"Login sebagai {self.user} (id {self.user.id}) — Sumi online. Model: {self.model()}")
+
+    # ---- generate
+    def build_system(self, rows, mode, target_name=None):
+        persona = self.store.get_persona(self.persona_name()) or SUMI_PROMPT
+        parts = [persona, COMMON_RULES]
+        uids = []
+        for r in reversed(rows):
+            if r["role"] == "user" and r["author_id"] not in uids:
+                uids.append(r["author_id"])
+            if len(uids) >= 6:
+                break
+        notes = self.store.notes_for(uids)
+        if notes:
+            lines = [f"- {name}: " + "; ".join(ns) for name, ns in notes]
+            parts.append("Catatan yang kamu ingat tentang anggota server:\n" + "\n".join(lines))
+        hint = MODE_HINTS.get(mode)
+        if hint:
+            parts.append(hint.format(name=target_name or "temanmu"))
+        return "\n\n".join(parts)
+
+    async def ask(self, channel_id, mode="direct", extra=None, target_name=None, use_history=True):
+        rows = self.store.recent(channel_id, MAX_HISTORY) if use_history else []
+        return await generate(
+            self.gsession, self.api_key(), self.model(),
+            self.build_system(rows, mode, target_name),
+            build_contents(rows, extra),
+        )
+
+    async def send_chunks(self, anchor: discord.Message, chunks, mention=False):
+        first = True
+        for c in chunks:
+            if first:
+                first = False
+                try:
+                    await anchor.reply(c, mention_author=mention)
+                    continue
+                except discord.HTTPException:
+                    pass  # pesan asli terhapus -> kirim biasa
+            await anchor.channel.send(c)
+
+    async def deliver(self, anchor, res, silent_error=False, human_delay=False, prefix=""):
+        if res.ok:
+            text = clean_output(res.text)
+            if not text:
+                return
+            self.store.add_message(anchor.channel.id, "model", self.user.id, self.user.display_name,
+                                   text, KEEP_PER_CHANNEL)
+            if human_delay:  # jeda "mengetik" biar terasa manusiawi
+                async with anchor.channel.typing():
+                    await asyncio.sleep(min(0.2 + len(text) / 120, 1.2))
+            text = (prefix + text) if prefix else text
+        else:
+            if silent_error:
+                return
+            text = res.text
+        await self.send_chunks(anchor, split_message(text))
+
+    async def say(self, m, instruction, prefix="", keep_session=True):
+        """Sumi merespons sebuah kejadian (mis. baru setuju menemani) dengan gaya personanya."""
+        lock = self.locks.setdefault(m.channel.id, asyncio.Lock())
+        async with lock:
+            async with m.channel.typing():
+                res = await self.ask(m.channel.id, "direct", extra=f"[kejadian: {instruction}]")
+            await self.deliver(m, res, prefix=prefix)
+        if keep_session and res.ok:
+            self.sessions[(m.channel.id, m.author.id)] = time.time() + SESSION_SECONDS
+
+    # ---- helper pesan
+    def clean_text(self, m: discord.Message):
+        t = m.clean_content
+        t = t.replace(f"@{m.guild.me.display_name}", "").replace(f"@{self.user.name}", "")
+        return t.strip()
+
+    def is_reply_to_me(self, m):
+        ref = m.reference
+        r = ref.resolved if ref else None
+        return isinstance(r, discord.Message) and r.author.id == self.user.id
+
+    def companion_for(self, cid, uid):
+        v = self.companions.get((cid, uid))
+        if not v:
+            return False
+        if v[0] < time.time():
+            del self.companions[(cid, uid)]
+            return False
+        return True
+
+    def session_for(self, cid, uid):
+        exp = self.sessions.get((cid, uid))
+        if not exp:
+            return False
+        if exp < time.time():
+            del self.sessions[(cid, uid)]
+            return False
+        return True
+
+    def note_activity(self, cid, uid):
+        now = time.time()
+        lst = [x for x in self.chatlog.get(cid, []) if now - x[0] < 120]
+        lst.append((now, uid))
+        self.chatlog[cid] = lst[-10:]
+
+    def humans_active(self, cid):
+        now = time.time()
+        return len({u for t, u in self.chatlog.get(cid, []) if now - t < 120})
+
+    def nimbrung_chance(self, cid, text):
+        if NIMBRUNG_PCT <= 0:
+            return 0
+        pct = NIMBRUNG_PCT
+        if "?" in text or QUESTION_RE.search(text):
+            pct = max(pct, 60)
+        if self.humans_active(cid) >= 2:  # beberapa orang lagi saling ngobrol
+            pct = max(pct, 55)
+        return pct
+
+    async def resolve_targets(self, m, low):
+        found = [u for u in m.mentions if u.id != self.user.id and not u.bot]
+        if found:
+            return found
+        mm = TARGET_RE.search(low)
+        if mm and SELF_RE.fullmatch(mm.group(1)):
+            return [m.author]
+        if not mm:
+            return [m.author] if SELF_RE.search(low) else []
+        q = mm.group(1).lower()
+        try:  # cari nama di penulis pesan terbaru channel ini
+            async for msg in m.channel.history(limit=100):
+                a = msg.author
+                if a.bot:
+                    continue
+                for n in {a.display_name.lower(), a.name.lower()}:
+                    if q == n or (len(q) >= 3 and (n.startswith(q) or q in n)):
+                        return [a]
+        except discord.HTTPException:
+            pass
+        return []
+
+    # ---- maksud dari bahasa natural
+    async def handle_intent(self, m, text):
+        body = NAME_RE.sub("", text).strip(" ,.!?\n\t")
+        low = body.lower()
+        cid = m.channel.id
+        now = time.time()
+
+        # stop (menemani / sesi ngobrol)
+        has_comp = any(k[0] == cid for k in self.companions)
+        has_sess = self.session_for(cid, m.author.id)
+        if STOP_RE.search(low) and (has_comp or has_sess) \
+                and (COMPANION_RE.search(low) or len(low.split()) <= 4):
+            for k in [k for k in self.companions if k[0] == cid]:
+                del self.companions[k]
+            self.sessions.pop((cid, m.author.id), None)
+            await self.say(m, "Dia minta kamu berhenti/udahan ngobrol. Pamit singkat.", keep_session=False)
+            return True
+
+        # temenin
+        if COMPANION_RE.search(low):
+            targets = await self.resolve_targets(m, low)
+            if not targets:
+                await self.say(m, "Kamu diminta menemani seseorang tapi tidak jelas siapa. Minta orangnya di-tag.")
+                return True
+            mins = 30
+            d = DURATION_RE.search(low)
+            if d:
+                mins = int(d.group(1)) * (60 if d.group(2).lower() == "jam" else 1)
+            elif "sejam" in low:
+                mins = 60
+            mins = max(1, min(120, mins))
+            for k in [k for k, v in self.companions.items() if v[0] < now]:
+                del self.companions[k]
+            added = []
+            for t in targets[:3]:
+                key = (cid, t.id)
+                if key in self.companions or len(self.companions) < MAX_COMPANIONS:
+                    self.companions[key] = (now + mins * 60, m.author.id)
+                    added.append(t)
+            if not added:
+                await self.say(m, "Kamu lagi menemani terlalu banyak orang, minta mereka coba nanti.")
+                return True
+            names = ", ".join(t.display_name for t in added)
+            await self.say(
+                m, f"Kamu setuju menemani {names} ngobrol selama {mins} menit. Sapa singkat sesuai persona.",
+                prefix=" ".join(t.mention for t in added) + " ")
+            return True
+
+        # panggil / tag
+        if CALL_RE.search(low):
+            targets = [u for u in m.mentions if u.id != self.user.id and not u.bot] or \
+                      (await self.resolve_targets(m, low) if TARGET_RE.search(low) else [])
+            targets = [t for t in targets if t.id != m.author.id] or targets
+            if targets:
+                caller = m.author.display_name
+                extra = f"{caller} minta kamu memanggil {', '.join(t.display_name for t in targets[:3])}. Konteks: {body[:200]}"
+                async with m.channel.typing():
+                    res = await self.ask(cid, "panggil", extra=extra, use_history=False)
+                tail = clean_output(res.text).replace("\n", " ") if res.ok else f"dipanggil {caller}"
+                await m.channel.send((" ".join(t.mention for t in targets[:3]) + " " + tail)[:1900])
+                return True
+
+        # ingat / lupa
+        nm = NOTE_RE.match(body)
+        if nm:
+            note = nm.group(1).strip()[:200]
+            ok = bot.store.add_note(m.author.id, m.author.display_name, note)
+            await self.say(m, f"Kamu {'menyimpan catatan tentang dia: ' + note if ok else 'gagal mencatat karena catatannya sudah penuh (maks 10), suruh dia bilang lupain dulu'}. Konfirmasi singkat.")
+            return True
+        if FORGET_RE.match(body):
+            bot.store.clear_notes(m.author.id)
+            await self.say(m, "Kamu menghapus semua catatan tentang dia. Konfirmasi singkat.")
+            return True
+        return False
+
+    # ---- on_message
+    async def on_message(self, m: discord.Message):
+        if m.author.bot or m.guild is None:
+            return
+        if GUILD_ID and m.guild.id != GUILD_ID:
+            return
+        if not self.is_active():
+            return
+
+        cid, uid = m.channel.id, m.author.id
+        key = (cid, uid)
+        mentioned = self.user in m.mentions
+        replied = self.is_reply_to_me(m)
+        chat = self.is_chat_channel(m.channel)
+        companion = self.companion_for(cid, uid)
+        session = self.session_for(cid, uid)
+        raw = self.clean_text(m)
+        named = bool(NAME_RE.search(raw))
+        if not (mentioned or replied or named or chat or companion or session):
+            return
+
+        text = raw
+        if not text:
+            if not (mentioned or replied):
+                return
+            text = "halo"
+        self.store.add_message(cid, "user", uid, m.author.display_name, text, KEEP_PER_CHANNEL)
+        self.note_activity(cid, uid)
+
+        ref = m.reference.resolved if m.reference else None
+        ref_human = isinstance(ref, discord.Message) and ref.author.id != self.user.id and not ref.author.bot
+        to_others = ref_human or any(u.id != self.user.id and not u.bot for u in m.mentions)
+
+        now = time.time()
+        called = mentioned or replied or named
+        try:
+            if called:
+                self.sessions[key] = now + SESSION_SECONDS   # buka sesi: balasan berikutnya tak perlu nama
+                if await self.handle_intent(m, text):
+                    return
+                mode = "direct"
+            elif companion:
+                if now - self.last_companion.get(key, 0) < 2:
+                    return
+                self.last_companion[key] = now
+                mode = "temani"
+            elif session and not to_others:
+                if now - self.last_session.get(key, 0) < 1:
+                    return
+                self.last_session[key] = now
+                mode = "sesi"
+            else:  # nimbrung (hanya di channel obrolan)
+                if not chat or len(text) < 2:
+                    return
+                if now - self.last_try.get(cid, 0) < NIMBRUNG_COOLDOWN:
+                    return
+                if random.random() * 100 >= self.nimbrung_chance(cid, text):
+                    return
+                self.last_try[cid] = now
+                mode = "nimbrung"
+
+            extra = None
+            if ref_human and ref.content:
+                extra = f'[pesan di atas membalas pesan {ref.author.display_name}: "{ref.clean_content[:300]}"]'
+
+            lock = self.locks.setdefault(cid, asyncio.Lock())
+            if mode in ("nimbrung", "temani") and lock.locked():
+                return
+            async with lock:
+                if mode in ("nimbrung", "sesi"):
+                    res = await self.ask(cid, mode, extra=extra, target_name=m.author.display_name)
+                    t = res.text.strip().upper()
+                    if not res.ok or "[SKIP]" in t or t == "SKIP":
+                        return
+                else:
+                    async with m.channel.typing():
+                        res = await self.ask(cid, mode, extra=extra, target_name=m.author.display_name)
+                await self.deliver(m, res, silent_error=(mode != "direct"), human_delay=(mode != "direct"))
+                if res.ok and mode in ("direct", "sesi"):
+                    self.sessions[key] = time.time() + SESSION_SECONDS   # perpanjang sesi
+        except discord.Forbidden:
+            log.warning("Tidak punya izin kirim pesan di #%s", getattr(m.channel, "name", cid))
+        except Exception:
+            log.exception("on_message error")
+
+
+bot = Sumi()
+
+
+# ------------------------------------------------------------------
+# Error handler
+# ------------------------------------------------------------------
+@bot.tree.error
+async def on_app_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+    if isinstance(error, app_commands.CheckFailure):
+        msg = "Perintah ini khusus admin / owner server."
+    else:
+        log.exception("Command error: %s", error)
+        msg = "Ada error internal, coba lagi."
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except discord.HTTPException:
+        pass
+
+
+# ------------------------------------------------------------------
+# Modal (input privat — tidak tampil di channel)
+# ------------------------------------------------------------------
+class PersonaModal(discord.ui.Modal, title="Tambah / Edit Role"):
+    nama = discord.ui.TextInput(label="Nama role", max_length=32, placeholder="contoh: sarkas")
+    instruksi = discord.ui.TextInput(
+        label="Instruksi (system prompt)", style=discord.TextStyle.paragraph, max_length=4000)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        name = self.nama.value.strip().lower().replace(" ", "-")
+        ins = self.instruksi.value.strip()
+        if not name or not ins:
+            await interaction.response.send_message("Nama dan instruksi tidak boleh kosong.", ephemeral=True)
+            return
+        bot.store.set_persona(name, ins)
+        await interaction.response.send_message(
+            f"Role **{name}** tersimpan. Aktifkan dengan `/sumi role nama:{name}`.", ephemeral=True)
+
+
+class ApiKeyModal(discord.ui.Modal, title="Ganti API Key Gemini"):
+    kunci = discord.ui.TextInput(label="API key Gemini baru", min_length=20, max_length=200)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        key = self.kunci.value.strip()
+        await interaction.response.defer(ephemeral=True)
+        ping = [{"role": "user", "parts": [{"text": "ping"}]}]
+        res = await generate(bot.gsession, key, bot.model(), "", ping, max_tokens=16)
+        if res.status in (400, 401, 403):
+            await interaction.followup.send(f"Key ditolak, tidak disimpan. {res.text}", ephemeral=True)
+            return
+        bot.store.set("api_key", key)
+        warn = "" if res.status == 200 else f" (tes mengembalikan status {res.status}; key tetap disimpan)"
+        await interaction.followup.send(f"API key diganti: `{mask(key)}`{warn}", ephemeral=True)
+
+
+# ------------------------------------------------------------------
+# Command OWNER / ADMIN saja: /sumi ...
+# ------------------------------------------------------------------
+class AdminGroup(app_commands.Group):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return is_admin(interaction)
+
+
+admin = AdminGroup(
+    name="sumi",
+    description="Pengaturan Sumi (khusus admin)",
+    default_permissions=discord.Permissions(administrator=True),
+    guild_only=True,
+)
+bot.tree.add_command(admin)
+
+
+async def persona_ac(interaction: discord.Interaction, current: str):
+    return [app_commands.Choice(name=n, value=n)
+            for n in bot.store.persona_names() if current.lower() in n.lower()][:25]
+
+
+@admin.command(name="aktif", description="Aktifkan Sumi")
+async def cmd_aktif(interaction: discord.Interaction):
+    bot.store.set("active", "1")
+    await interaction.response.send_message("Sumi aktif.", ephemeral=True)
+
+
+@admin.command(name="nonaktif", description="Nonaktifkan Sumi (tidak membalas apa pun)")
+async def cmd_nonaktif(interaction: discord.Interaction):
+    bot.store.set("active", "0")
+    await interaction.response.send_message("Sumi nonaktif. `/sumi aktif` untuk menyalakan lagi.", ephemeral=True)
+
+
+@admin.command(name="status", description="Lihat status Sumi")
+async def cmd_status(interaction: discord.Interaction):
+    msgs, notes = bot.store.counts()
+    src = "database" if bot.store.get("api_key") else ".env"
+    roles = ", ".join(bot.store.persona_names())
+    text = (
+        "**Status Sumi**\n"
+        f"Aktif: {'ya' if bot.is_active() else 'tidak'}\n"
+        f"Role: `{bot.persona_name()}` (tersedia: {roles})\n"
+        f"Model: `{bot.model()}`\n"
+        f"API key: `{mask(bot.api_key())}` (dari {src})\n"
+        f"Memori: {msgs} pesan, {notes} catatan"
+    )
+    await interaction.response.send_message(text, ephemeral=True)
+
+
+@admin.command(name="role", description="Ganti role/persona Sumi (sarkas, dll)")
+@app_commands.describe(nama="Nama role")
+@app_commands.autocomplete(nama=persona_ac)
+async def cmd_role(interaction: discord.Interaction, nama: str):
+    nama = nama.strip().lower()
+    if bot.store.get_persona(nama) is None:
+        await interaction.response.send_message(
+            f"Role `{nama}` tidak ada. Tersedia: {', '.join(bot.store.persona_names())}", ephemeral=True)
+        return
+    bot.store.set("persona", nama)
+    await interaction.response.send_message(f"Role aktif: **{nama}**", ephemeral=True)
+
+
+@admin.command(name="role_tambah", description="Tambah/edit role dengan instruksimu (buka form)")
+async def cmd_role_tambah(interaction: discord.Interaction):
+    await interaction.response.send_modal(PersonaModal())
+
+
+@admin.command(name="model", description="Ganti model Gemini")
+@app_commands.describe(nama="Contoh: gemini-3.5-flash-lite")
+async def cmd_model(interaction: discord.Interaction, nama: str):
+    nama = nama.strip().removeprefix("models/")
+    await interaction.response.defer(ephemeral=True)
+    ping = [{"role": "user", "parts": [{"text": "ping"}]}]
+    res = await generate(bot.gsession, bot.api_key(), nama, "", ping, max_tokens=16)
+    if res.status in (400, 404):
+        await interaction.followup.send(f"Model ditolak, tidak disimpan. {res.text}", ephemeral=True)
+        return
+    bot.store.set("model", nama)
+    await interaction.followup.send(f"Model diganti ke `{nama}`.", ephemeral=True)
+
+
+@admin.command(name="apikey", description="Ganti API key Gemini (form privat)")
+async def cmd_apikey(interaction: discord.Interaction):
+    await interaction.response.send_modal(ApiKeyModal())
+
+
+# ------------------------------------------------------------------
+if __name__ == "__main__":
+    if not DISCORD_TOKEN:
+        raise SystemExit("DISCORD_TOKEN kosong. Isi di .env atau Variables hosting.")
+    bot.run(DISCORD_TOKEN)
