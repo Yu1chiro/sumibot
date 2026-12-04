@@ -56,10 +56,16 @@ DEFAULT_MODEL = os.environ.get("MODEL", "gemini-3.5-flash-lite").strip()
 NIMBRUNG_PCT = max(0, min(100, int(os.environ.get("NIMBRUNG_PCT", "100") or 100)))
 SESSION_SECONDS = max(1, int(os.environ.get("SESSION_MINUTES", "10") or 10)) * 60  # lama "sesi ngobrol" setelah nama disebut
 
+# Pengaturan interaksi antar-bot (anti infinite loop)
+ALLOW_BOTS = os.environ.get("ALLOW_BOTS", "1").strip() == "1"
+ALLOWED_BOT_IDS = {int(x) for x in os.environ.get("ALLOWED_BOT_IDS", "").replace(" ", "").split(",") if x.isdigit()}
+BOT_MAX_TURNS = max(1, int(os.environ.get("BOT_MAX_TURNS", "6") or 6))
+BOT_COOLDOWN = float(os.environ.get("BOT_COOLDOWN", "4") or 4)
+
 CHAT_KEYWORDS = ("ai-chat", "general")   # channel zona nimbrung (nama mengandung kata ini)
 MAX_HISTORY = 12                         # pesan terakhir yang dikirim ke Gemini
 KEEP_PER_CHANNEL = 30                    # pesan yang disimpan per channel
-NIMBRUNG_COOLDOWN = float(os.environ.get("NIMBRUNG_COOLDOWN", "2") or 2)                   # detik antar percobaan nimbrung per channel
+NIMBRUNG_COOLDOWN = float(os.environ.get("NIMBRUNG_COOLDOWN", "2") or 2)  # detik antar percobaan nimbrung per channel
 MAX_COMPANIONS = 5
 
 log = logging.getLogger("sumi")
@@ -323,7 +329,9 @@ class Sumi(discord.Client):
         self.locks = {}           # channel_id -> Lock
         self.sessions = {}        # (channel_id, user_id) -> expiry (sesi ngobrol setelah nama disebut)
         self.last_session = {}    # (channel_id, user_id) -> ts
-        self.chatlog = {}        # channel_id -> [(ts, user_id)]
+        self.chatlog = {}         # channel_id -> [(ts, user_id)]
+        self.bot_turns = {}       # channel_id -> jumlah balasan bot-ke-bot berturut-turut
+        self.last_bot_reply = {}  # channel_id -> ts balasan terakhir ke bot
 
     # ---- config
     def is_active(self):
@@ -341,6 +349,15 @@ class Sumi(discord.Client):
     def is_chat_channel(self, channel):
         name = (getattr(channel, "name", "") or "").lower()
         return any(k in name for k in CHAT_KEYWORDS)
+
+    def is_allowed_bot(self, user) -> bool:
+        if not user.bot or (self.user and user.id == self.user.id):
+            return False
+        if not ALLOW_BOTS:
+            return False
+        if ALLOWED_BOT_IDS:
+            return user.id in ALLOWED_BOT_IDS
+        return True
 
     # ---- lifecycle
     async def setup_hook(self):
@@ -403,7 +420,7 @@ class Sumi(discord.Client):
         if res.ok:
             text = clean_output(res.text)
             if not text:
-                return
+                return False
             self.store.add_message(anchor.channel.id, "model", self.user.id, self.user.display_name,
                                    text, KEEP_PER_CHANNEL)
             if human_delay:  # jeda "mengetik" biar terasa manusiawi
@@ -412,9 +429,10 @@ class Sumi(discord.Client):
             text = (prefix + text) if prefix else text
         else:
             if silent_error:
-                return
+                return False
             text = res.text
         await self.send_chunks(anchor, split_message(text))
+        return res.ok
 
     async def say(self, m, instruction, prefix="", keep_session=True):
         """Sumi merespons sebuah kejadian (mis. baru setuju menemani) dengan gaya personanya."""
@@ -429,13 +447,24 @@ class Sumi(discord.Client):
     # ---- helper pesan
     def clean_text(self, m: discord.Message):
         t = m.clean_content
-        t = t.replace(f"@{m.guild.me.display_name}", "").replace(f"@{self.user.name}", "")
+        if m.guild and m.guild.me:
+            t = t.replace(f"@{m.guild.me.display_name}", "")
+        if self.user:
+            t = t.replace(f"@{self.user.name}", "")
         return t.strip()
 
-    def is_reply_to_me(self, m):
+    async def resolve_ref(self, m: discord.Message):
         ref = m.reference
-        r = ref.resolved if ref else None
-        return isinstance(r, discord.Message) and r.author.id == self.user.id
+        if not ref:
+            return None
+        if isinstance(ref.resolved, discord.Message):
+            return ref.resolved
+        if ref.message_id:
+            try:
+                return await m.channel.fetch_message(ref.message_id)
+            except discord.HTTPException:
+                return None
+        return None
 
     def companion_for(self, cid, uid):
         v = self.companions.get((cid, uid))
@@ -476,7 +505,7 @@ class Sumi(discord.Client):
         return pct
 
     async def resolve_targets(self, m, low):
-        found = [u for u in m.mentions if u.id != self.user.id and not u.bot]
+        found = [u for u in m.mentions if u.id != self.user.id and (not u.bot or self.is_allowed_bot(u))]
         if found:
             return found
         mm = TARGET_RE.search(low)
@@ -488,7 +517,7 @@ class Sumi(discord.Client):
         try:  # cari nama di penulis pesan terbaru channel ini
             async for msg in m.channel.history(limit=100):
                 a = msg.author
-                if a.bot:
+                if a.id == self.user.id or (a.bot and not self.is_allowed_bot(a)):
                     continue
                 for n in {a.display_name.lower(), a.name.lower()}:
                     if q == n or (len(q) >= 3 and (n.startswith(q) or q in n)):
@@ -547,7 +576,7 @@ class Sumi(discord.Client):
 
         # panggil / tag
         if CALL_RE.search(low):
-            targets = [u for u in m.mentions if u.id != self.user.id and not u.bot] or \
+            targets = [u for u in m.mentions if u.id != self.user.id and (not u.bot or self.is_allowed_bot(u))] or \
                       (await self.resolve_targets(m, low) if TARGET_RE.search(low) else [])
             targets = [t for t in targets if t.id != m.author.id] or targets
             if targets:
@@ -574,7 +603,9 @@ class Sumi(discord.Client):
 
     # ---- on_message
     async def on_message(self, m: discord.Message):
-        if m.author.bot or m.guild is None:
+        if m.guild is None or (self.user and m.author.id == self.user.id):
+            return
+        if m.author.bot and not self.is_allowed_bot(m.author):
             return
         if GUILD_ID and m.guild.id != GUILD_ID:
             return
@@ -582,9 +613,21 @@ class Sumi(discord.Client):
             return
 
         cid, uid = m.channel.id, m.author.id
+        now = time.time()
+
+        # Rem otomatis saat ngobrol dengan sesama bot biar gak infinite loop
+        if m.author.bot:
+            if self.bot_turns.get(cid, 0) >= BOT_MAX_TURNS:
+                return
+            if now - self.last_bot_reply.get(cid, 0) < BOT_COOLDOWN:
+                return
+        else:
+            self.bot_turns[cid] = 0  # reset counter kalau manusia ikut chat
+
         key = (cid, uid)
         mentioned = self.user in m.mentions
-        replied = self.is_reply_to_me(m)
+        ref_msg = await self.resolve_ref(m)
+        replied = isinstance(ref_msg, discord.Message) and ref_msg.author.id == self.user.id
         chat = self.is_chat_channel(m.channel)
         companion = self.companion_for(cid, uid)
         session = self.session_for(cid, uid)
@@ -601,16 +644,18 @@ class Sumi(discord.Client):
         self.store.add_message(cid, "user", uid, m.author.display_name, text, KEEP_PER_CHANNEL)
         self.note_activity(cid, uid)
 
-        ref = m.reference.resolved if m.reference else None
-        ref_human = isinstance(ref, discord.Message) and ref.author.id != self.user.id and not ref.author.bot
-        to_others = ref_human or any(u.id != self.user.id and not u.bot for u in m.mentions)
+        ref_other = isinstance(ref_msg, discord.Message) and ref_msg.author.id != self.user.id and (
+            not ref_msg.author.bot or self.is_allowed_bot(ref_msg.author)
+        )
+        to_others = ref_other or any(
+            u.id != self.user.id and (not u.bot or self.is_allowed_bot(u)) for u in m.mentions
+        )
 
-        now = time.time()
         called = mentioned or replied or named
         try:
             if called:
                 self.sessions[key] = now + SESSION_SECONDS   # buka sesi: balasan berikutnya tak perlu nama
-                if await self.handle_intent(m, text):
+                if not m.author.bot and await self.handle_intent(m, text):
                     return
                 mode = "direct"
             elif companion:
@@ -634,8 +679,11 @@ class Sumi(discord.Client):
                 mode = "nimbrung"
 
             extra = None
-            if ref_human and ref.content:
-                extra = f'[pesan di atas membalas pesan {ref.author.display_name}: "{ref.clean_content[:300]}"]'
+            if ref_other and ref_msg.content:
+                extra = f'[pesan di atas membalas pesan {ref_msg.author.display_name}: "{ref_msg.clean_content[:300]}"]'
+            if m.author.bot:
+                bot_note = f"[pengirim pesan terakhir ini adalah sesama bot Discord bernama {m.author.display_name}; balas secara natural seperti teman ngobrol]"
+                extra = f"{extra}\n{bot_note}" if extra else bot_note
 
             lock = self.locks.setdefault(cid, asyncio.Lock())
             if mode in ("nimbrung", "temani") and lock.locked():
@@ -649,9 +697,17 @@ class Sumi(discord.Client):
                 else:
                     async with m.channel.typing():
                         res = await self.ask(cid, mode, extra=extra, target_name=m.author.display_name)
-                await self.deliver(m, res, silent_error=(mode != "direct"), human_delay=(mode != "direct"))
-                if res.ok and mode in ("direct", "sesi"):
-                    self.sessions[key] = time.time() + SESSION_SECONDS   # perpanjang sesi
+                sent = await self.deliver(
+                    m, res,
+                    silent_error=(mode != "direct" or m.author.bot),
+                    human_delay=(mode != "direct" or m.author.bot),
+                )
+                if sent:
+                    if m.author.bot:
+                        self.bot_turns[cid] = self.bot_turns.get(cid, 0) + 1
+                        self.last_bot_reply[cid] = time.time()
+                    if mode in ("direct", "sesi"):
+                        self.sessions[key] = time.time() + SESSION_SECONDS   # perpanjang sesi
         except discord.Forbidden:
             log.warning("Tidak punya izin kirim pesan di #%s", getattr(m.channel, "name", cid))
         except Exception:
