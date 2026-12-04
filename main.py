@@ -5,10 +5,10 @@ Jalankan:  python main.py
 
 Member cukup ngetik biasa:
   "sumi lu apa kabar"            -> Sumi jawab (tanpa tag)
-  "sumi temenin si @mira11"      -> Sumi menemani mira (auto-balas beberapa menit)
-  "sumi panggil @mira"           -> Sumi memanggil / nge-tag mira
+  "sumi temenin si @mira11"      -> Sumi menemani mira / bot lain (auto-balas beberapa menit)
+  "sumi panggil @mira"           -> Sumi memanggil / nge-tag mira / bot lain
   "sumi ingat aku suka kopi"     -> Sumi mencatat
-  "sumi stop"                    -> berhenti menemani
+  "sumi stop"                    -> berhenti menemani / stop interaksi bot
 Di channel ai-chat / general Sumi juga nimbrung sendiri (kadang me-reply).
 
 Command (khusus owner/admin): /sumi aktif | nonaktif | status | role | role_tambah | model | apikey
@@ -56,11 +56,11 @@ DEFAULT_MODEL = os.environ.get("MODEL", "gemini-3.5-flash-lite").strip()
 NIMBRUNG_PCT = max(0, min(100, int(os.environ.get("NIMBRUNG_PCT", "100") or 100)))
 SESSION_SECONDS = max(1, int(os.environ.get("SESSION_MINUTES", "10") or 10)) * 60  # lama "sesi ngobrol" setelah nama disebut
 
-# Pengaturan interaksi antar-bot (anti infinite loop)
+# Pengaturan interaksi antar-bot (0 = lanjut terus tanpa batas giliran)
 ALLOW_BOTS = os.environ.get("ALLOW_BOTS", "1").strip() == "1"
 ALLOWED_BOT_IDS = {int(x) for x in os.environ.get("ALLOWED_BOT_IDS", "").replace(" ", "").split(",") if x.isdigit()}
-BOT_MAX_TURNS = max(1, int(os.environ.get("BOT_MAX_TURNS", "6") or 6))
-BOT_COOLDOWN = float(os.environ.get("BOT_COOLDOWN", "4") or 4)
+BOT_MAX_TURNS = int(os.environ.get("BOT_MAX_TURNS", "0") or 0)
+BOT_COOLDOWN = float(os.environ.get("BOT_COOLDOWN", "3") or 3)
 
 CHAT_KEYWORDS = ("ai-chat", "general")   # channel zona nimbrung (nama mengandung kata ini)
 MAX_HISTORY = 12                         # pesan terakhir yang dikirim ke Gemini
@@ -332,6 +332,7 @@ class Sumi(discord.Client):
         self.chatlog = {}         # channel_id -> [(ts, user_id)]
         self.bot_turns = {}       # channel_id -> jumlah balasan bot-ke-bot berturut-turut
         self.last_bot_reply = {}  # channel_id -> ts balasan terakhir ke bot
+        self.bot_paused = set()   # channel_id yang obrolan bot-nya di-stop manual
 
     # ---- config
     def is_active(self):
@@ -533,14 +534,15 @@ class Sumi(discord.Client):
         cid = m.channel.id
         now = time.time()
 
-        # stop (menemani / sesi ngobrol)
+        # stop (menemani / sesi ngobrol / interaksi bot)
         has_comp = any(k[0] == cid for k in self.companions)
-        has_sess = self.session_for(cid, m.author.id)
-        if STOP_RE.search(low) and (has_comp or has_sess) \
-                and (COMPANION_RE.search(low) or len(low.split()) <= 4):
+        has_sess = any(k[0] == cid for k in self.sessions)
+        if STOP_RE.search(low) and (has_comp or has_sess or len(low.split()) <= 3):
             for k in [k for k in self.companions if k[0] == cid]:
                 del self.companions[k]
-            self.sessions.pop((cid, m.author.id), None)
+            for k in [k for k in self.sessions if k[0] == cid]:
+                del self.sessions[k]
+            self.bot_paused.add(cid)
             await self.say(m, "Dia minta kamu berhenti/udahan ngobrol. Pamit singkat.", keep_session=False)
             return True
 
@@ -615,14 +617,16 @@ class Sumi(discord.Client):
         cid, uid = m.channel.id, m.author.id
         now = time.time()
 
-        # Rem otomatis saat ngobrol dengan sesama bot biar gak infinite loop
+        # Pengaturan interaksi antar-bot (0 = lanjut terus sampai di-stop owner)
         if m.author.bot:
-            if self.bot_turns.get(cid, 0) >= BOT_MAX_TURNS:
+            if cid in self.bot_paused:
+                return
+            if BOT_MAX_TURNS > 0 and self.bot_turns.get(cid, 0) >= BOT_MAX_TURNS:
                 return
             if now - self.last_bot_reply.get(cid, 0) < BOT_COOLDOWN:
                 return
         else:
-            self.bot_turns[cid] = 0  # reset counter kalau manusia ikut chat
+            self.bot_turns[cid] = 0
 
         key = (cid, uid)
         mentioned = self.user in m.mentions
@@ -654,9 +658,11 @@ class Sumi(discord.Client):
         called = mentioned or replied or named
         try:
             if called:
+                if not m.author.bot:
+                    self.bot_paused.discard(cid)
+                    if await self.handle_intent(m, text):
+                        return
                 self.sessions[key] = now + SESSION_SECONDS   # buka sesi: balasan berikutnya tak perlu nama
-                if not m.author.bot and await self.handle_intent(m, text):
-                    return
                 mode = "direct"
             elif companion:
                 if now - self.last_companion.get(key, 0) < 2:
@@ -802,7 +808,7 @@ async def cmd_aktif(interaction: discord.Interaction):
 @admin.command(name="nonaktif", description="Nonaktifkan Sumi (tidak membalas apa pun)")
 async def cmd_nonaktif(interaction: discord.Interaction):
     bot.store.set("active", "0")
-    await interaction.response.send_message("Sumi nonaktif. `/sumi aktif` untuk menyalakan lagi.", ephemeral=True)
+    await interaction.response.send_message("Kumo nonaktif. `/sumi aktif` untuk menyalakan lagi.", ephemeral=True)
 
 
 @admin.command(name="status", description="Lihat status Sumi")
